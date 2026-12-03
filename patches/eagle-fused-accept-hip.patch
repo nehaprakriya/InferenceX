@@ -1,0 +1,66 @@
+From 425f16456780e1b235e4b31fdfaad87d47dfb244 Mon Sep 17 00:00:00 2001
+From: root <root@pit2-p03-g23.pit2.tensorwave.lan>
+Date: Thu, 3 Dec 2026 07:26:59 +0000
+Subject: [PATCH] =?UTF-8?q?iter-3:=20Enable=20fused=20EAGLE=20accept=20on?=
+ =?UTF-8?q?=20HIP=20for=20simulated=20acceptance=20mode=20=E2=80=94=20the?=
+ =?UTF-8?q?=20chain=5Faccept=20Triton=20kernel=20replaces=20verify=5Ftree?=
+ =?UTF-8?q?=5Fgreedy=5Ffunc=20+=203=20cross-rank=20broadcasts=20per=20deco?=
+ =?UTF-8?q?de=20step=20when=20SGLANG=5FSIMULATE=5FACC=5FLEN=20>=200?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ python/sglang/srt/speculative/eagle_utils.py | 28 +++++++++++++++++---
+ 1 file changed, 25 insertions(+), 3 deletions(-)
+
+diff --git a/python/sglang/srt/speculative/eagle_utils.py b/python/sglang/srt/speculative/eagle_utils.py
+index a775dd3425..9088e57c95 100644
+--- a/python/sglang/srt/speculative/eagle_utils.py
++++ b/python/sglang/srt/speculative/eagle_utils.py
+@@ -1249,18 +1249,40 @@ def _chain_accept_applies(
+ 
+     This requires CUDA, a chain draft whose tree width is the accept width, an
+     injected length (if any) already on the device, and no watermark.
++    HIP is supported for simulated acceptance mode (all ranks accept the same
++    simulated length, so no cross-rank broadcast is needed).
+     """
+-    if not _fused_accept_enabled() or not logits.is_cuda or _is_hip or watermark:
+-        return False
++    # For HIP with simulated acceptance, enable fused accept even without
++    # NV_MEGA_RUNTIME_OPTIMIZATION since all ranks compute the same result
++    hip_simulated = (
++        _is_hip
++        and simulate_acc_len > 0
++        and simulated_acc_len is not None
++        and simulate_acc_token_mode in ("fixed", "real-draft-token")
++    )
++    if not hip_simulated:
++        if not _fused_accept_enabled() or not logits.is_cuda or watermark:
++            return False
++    else:
++        if not logits.is_cuda or watermark:
++            return False
+     if verify_input.tree_topk != 1:
+         return False
+     if verify_input.draft_token_num != verify_input.max_tree_depth:
+         return False
+     if simulate_acc_len > 0:
+-        return simulated_acc_len is not None and simulate_acc_token_mode in (
++        # Simulated acceptance is deterministic across ranks, so HIP is safe
++        result = simulated_acc_len is not None and simulate_acc_token_mode in (
+             "fixed",
+             "real-draft-token",
+         )
++        if result and _is_hip:
++            logger.info("EAGLE fused accept enabled on HIP for simulated acceptance")
++        return result
++    # For real verification, HIP needs the cross-rank broadcast that the
++    # non-fused path provides
++    if _is_hip:
++        return False
+     return True
+ 
+ 
+-- 
+2.43.0
